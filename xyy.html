@@ -1,634 +1,264 @@
-# -*- coding: utf-8 -*-
-"""
-暖心弹窗 · 雪人版（Tkinter）
-==================================================================
-流程：
-  1) 深蓝夜空：先落一场雪（雪花飘落、左右摇摆、高低错落）
-  2) 雪越下越密时，一个雪人"啪"地立起来：
-     身体 → 脑袋从上方落下 → 眼睛 / 眉毛 / 腮红 / 嘴 → 三颗纽扣 → 树枝手臂
-     然后轻轻上下浮动、偶尔眨眼
-  3) 祝福弹窗一批批冒出来（越冒越快，模拟爆发感）
-  4) 最后浮出一句话：初见乍惊欢，久处仍怦然
-  5) 随时按 Esc  —— 一键关闭所有窗口并退出（保命快捷键）
-
-全程只用标准库 tkinter，单文件即可运行：python love_popups.py
-==================================================================
-"""
-
-import math
-import random
-import time
-import tkinter as tk
-
-# ─────────────────────────── 可调参数 ───────────────────────────
-
-MESSAGES = [
-    "保持微笑呀", "今天过得开心嘛", "记得吃水果", "天冷了，多穿衣服",
-    "愿所有烦恼都消失", "多喝水哦~", "别熬夜", "梦想成真",
-    "我想你了", "顺顺利利", "好好爱自己", "期待下一次见面",
-    "天天开心", "圣诞快乐", "早点休息", "喜乐无忧",
-    "一切都会好起来的", "你是最棒的！", "记得吃早饭", "保持好心情",
-]
-
-# 马卡龙色系（弹窗底色）
-COLORS = [
-    "#FFB6C1", "#87CEEB", "#98FB98", "#FFD700", "#FFA07A",
-    "#E6E6FA", "#F0E68C", "#AFEEEE", "#FFE4E1", "#FFFACD",
-    "#D8BFD8", "#B0E0E6", "#FFDAB9",
-]
-
-FINAL_TEXT = "初见乍惊欢，久处仍怦然"
-
-POPUP_TOTAL = 60            # 最多生成多少个弹窗
-
-# 时间轴（毫秒）
-T_SNOWMAN_START = 2200      # 雪人开始出现（之前只有落雪）
-T_POPUP_START = 4700        # 第一个弹窗
-T_STAGE_CLOSE = 6200        # 关闭舞台（露出桌面）
-T_FINAL_DELAY = 1800        # 最后一个弹窗之后多久出收尾卡片
-
-FRAME_MS = 20               # 动画帧间隔（约 50fps）
-
-NIGHT = "#060b16"           # 夜空底色
-
-# 雪人配色
-SNOW_WHITE = "#fbfdff"
-SNOW_BODY = "#f8fbff"
-SNOW_SHADE = "#edf4fc"
-INK = "#141414"             # 眼睛 / 眉毛 / 嘴 / 纽扣
-BLUSH = "#ff9db6"           # 腮红
-TWIG = "#7c8f3f"            # 树枝手臂
-
-FONT = "微软雅黑"
-
-
-def ease_out_back(p):
-    """带一点点回弹的缓动：0 → 1（中途略微冲过头再收回）"""
-    c1 = 1.70158
-    c3 = c1 + 1
-    return 1 + c3 * (p - 1) ** 3 + c1 * (p - 1) ** 2
-
-
-class Celebration:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.W = root.winfo_screenwidth()
-        self.H = root.winfo_screenheight()
-
-        self.running = True
-        self.popups = []        # 所有弹窗
-        self.used = []          # 已占用的弹窗矩形 (w, h, x, y)，用于避让
-        self.final_win = None
-        self.stage = None
-        self.canvas = None
-
-        # 落雪
-        self.flakes = []        # [item, base_x, y, r, vy, sway_amp, phase, sway_speed]
-
-        # 雪人
-        self.R = 1.0
-        self.snowman_items = [] # 上下浮动时整体移动
-        self.parts = []         # 五官 / 纽扣 / 手臂 的出场动画
-        self.eyes = []          # 眨眼用
-        self.body = self.body_shade = self.head = self.head_shade = None
-        self.snowman_end = 0    # 出场动画结束时刻（相对 T_SNOWMAN_START）
-        self._bob_dy = 0.0
-        self._blink_closed = False
-
-        self.msgs = MESSAGES[:]
-        random.shuffle(self.msgs)
-
-        self.t0 = time.perf_counter() * 1000
-
-        # 保命：应用级绑 Esc，任意窗口都能触发
-        root.bind_all("<Escape>", self._emergency_close)
-
-        self._build_stage()
-        self._build_snow()
-        self._build_snowman()
-        self._fade_stage(0.0)
-
-        # 时间轴：全部交给 after，不再用线程
-        root.after(0, self._tick)
-        root.after(T_POPUP_START, lambda: self._popup_sequence(0))
-        root.after(T_STAGE_CLOSE, self._close_stage)
-
-    # ─────────────────────── 开场舞台 ───────────────────────
-
-    def _build_stage(self):
-        self.stage = tk.Toplevel(self.root)
-        self.stage.overrideredirect(True)              # 无边框全屏
-        self.stage.geometry(f"{self.W}x{self.H}+0+0")
-        self.stage.configure(bg=NIGHT)
-        self.stage.attributes("-topmost", True)
-
-        self.canvas = tk.Canvas(
-            self.stage, width=self.W, height=self.H,
-            bg=NIGHT, highlightthickness=0, bd=0,
-        )
-        self.canvas.pack(fill="both", expand=True)
-
-        try:
-            self.stage.focus_force()
-        except tk.TclError:
-            pass
-
-    def _fade_stage(self, a):
-        """整块舞台由暗到亮淡入"""
-        if not self.running or self.stage is None:
-            return
-        a = min(1.0, a + 0.09)
-        try:
-            self.stage.attributes("-alpha", a)
-        except tk.TclError:
-            return
-        if a < 1.0:
-            self.root.after(28, lambda: self._fade_stage(a))
-
-    # ─────────────────────── 落雪 ───────────────────────
-
-    def _build_snow(self):
-        n = max(120, int(self.W * self.H / 9000))      # 随屏幕大小增减
-        for _ in range(n):
-            r = random.choice((1, 1, 2, 2, 2, 3, 3, 4))
-            if r >= 3:
-                col = "#ffffff"
-            elif r == 2:
-                col = random.choice(("#ffffff", "#eaf2fc", "#d8e4f4"))
-            else:
-                col = random.choice(("#cfdcec", "#bccbe0", "#e9f0fb"))
-
-            x = random.uniform(-20, self.W + 20)
-            y = random.uniform(-self.H, self.H)        # 开场就铺满整个天空
-            vy = 0.50 + r * 0.38 + random.uniform(0, 0.5)   # 大雪花落得快
-
-            item = self.canvas.create_oval(x - r, y - r, x + r, y + r,
-                                           fill=col, outline="")
-            # [item, 基准x, y, 半径, 下落速度, 摆幅, 相位, 摆动速度]
-            self.flakes.append([
-                item, x, y, r, vy,
-                random.uniform(6, 26), random.uniform(0, 6.28),
-                random.uniform(0.6, 1.5),
-            ])
-
-    def _render_snow(self, t_ms):
-        t = t_ms / 1000.0
-        W, H = self.W, self.H
-        for f in self.flakes:
-            f[2] += f[4]
-            if f[2] > H + 12:                          # 落到底就回到顶部
-                f[2] = -12
-                f[1] = random.uniform(-20, W + 20)
-            x = f[1] + f[5] * math.sin(t * f[7] * 1.6 + f[6])
-            r = f[3]
-            self.canvas.coords(f[0], x - r, f[2] - r, x + r, f[2] + r)
-
-    # ─────────────────────── 雪人 ───────────────────────
-
-    @staticmethod
-    def _blob_pts(cx, cy, rx, ry, seed, n=16, jitter=0.055):
-        """不规则雪球的轮廓点（固定随机种子，保证缩放时形状稳定）"""
-        rnd = random.Random(seed)
-        pts = []
-        for i in range(n):
-            th = 2 * math.pi * i / n
-            k = 1 + rnd.uniform(-jitter, jitter)
-            pts.append(cx + math.cos(th) * rx * k)
-            pts.append(cy + math.sin(th) * ry * k)
-        return pts
-
-    def _set_blob(self, h, s, dy=0.0):
-        self.canvas.coords(
-            h["item"],
-            *self._blob_pts(h["cx"], h["cy"] + dy, h["rx"] * s, h["ry"] * s, h["seed"]),
-        )
-
-    def _apply_part(self, pt, s):
-        """按比例 s 展开某个小部件（从自己的中心缩放）"""
-        kind, item, d = pt["kind"], pt["item"], pt["data"]
-        if kind in ("oval", "ring"):
-            cx, cy, rx, ry = d
-            self.canvas.coords(item, cx - rx * s, cy - ry * s, cx + rx * s, cy + ry * s)
-        elif kind == "line":
-            x1, y1, x2, y2 = d
-            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-            self.canvas.coords(
-                item,
-                mx + (x1 - mx) * s, my + (y1 - my) * s,
-                mx + (x2 - mx) * s, my + (y2 - my) * s,
-            )
-        else:                                   # arm：从根部（身体处）向外"长"出来
-            bx, by, tx, ty = d
-            self.canvas.coords(item, bx, by, bx + (tx - bx) * s, by + (ty - by) * s)
-
-    def _build_snowman(self):
-        R = min(self.W, self.H) * 0.11
-        self.R = R
-        cx = self.W * 0.5
-        hy = self.H * 0.5 - 0.76 * R               # 脑袋中心
-        by = hy + 1.50 * R                         # 身体中心
-        self.hx, self.hy, self.by = cx, hy, by
-        cv = self.canvas
-
-        def blob(cx_, cy_, rx, ry, seed, fill):
-            it = cv.create_polygon(
-                self._blob_pts(cx_, cy_, rx, ry, seed),
-                smooth=True, fill=fill, outline="",
-            )
-            self.snowman_items.append(it)
-            return {"item": it, "cx": cx_, "cy": cy_, "rx": rx, "ry": ry, "seed": seed}
-
-        def oval(cx_, cy_, rx, ry, **kw):
-            it = cv.create_oval(cx_ - rx, cy_ - ry, cx_ + rx, cy_ + ry, **kw)
-            self.snowman_items.append(it)
-            return it
-
-        def line(x1, y1, x2, y2, **kw):
-            it = cv.create_line(x1, y1, x2, y2, capstyle=tk.ROUND, **kw)
-            self.snowman_items.append(it)
-            return it
-
-        def add_part(item, kind, data, t0, dur):
-            pt = {"item": item, "kind": kind, "data": data,
-                  "t0": t0, "dur": dur, "done": False, "hidden": True}
-            self.parts.append(pt)
-            self._apply_part(pt, 0.0)           # 初始收成一点
-            cv.itemconfigure(item, state="hidden")   # 并且藏起来，等出场那一刻再显示
-
-        # ── 身体（两层：亮雪 + 淡蓝灰的阴影） ──
-        self.body = blob(cx, by, 0.95 * R, 0.98 * R, 11, SNOW_BODY)
-        self.body_shade = blob(cx + 0.06 * R, by + 0.10 * R,
-                               0.78 * R, 0.80 * R, 5, SNOW_SHADE)
-
-        # ── 脑袋（比身体略大，盖在身体上方） ──
-        self.head = blob(cx, hy, 1.00 * R, 0.94 * R, 23, SNOW_WHITE)
-        self.head_shade = blob(cx + 0.10 * R, hy + 0.16 * R,
-                               0.78 * R, 0.74 * R, 7, "#f3f8fe")
-
-        # ── 眼睛 + 高光 ──
-        for ex, ey, erx, ery in ((-0.31, -0.14, 0.105, 0.125),
-                                 (0.27, -0.11, 0.125, 0.145)):
-            exc, eyc = cx + ex * R, hy + ey * R
-            rx, ry = erx * R, ery * R
-            eye = oval(exc, eyc, rx, ry, fill=INK, outline="")
-            hx_, hy_ = exc - rx * 0.30, eyc - ry * 0.34
-            hr = 0.032 * R
-            hl = oval(hx_, hy_, hr, hr, fill="#ffffff", outline="")
-            add_part(eye, "oval", (exc, eyc, rx, ry),
-                     700 + random.uniform(0, 60), 240)
-            add_part(hl, "oval", (hx_, hy_, hr, hr),
-                     760 + random.uniform(0, 40), 220)
-            self.eyes.append((eye, hl, exc, eyc, rx, ry))
-
-        # ── 粗眉毛 ──
-        for x1, y1, x2, y2 in ((-0.50, -0.37, -0.20, -0.31),
-                               (0.16, -0.39, 0.45, -0.38)):
-            p1 = (cx + x1 * R, hy + y1 * R)
-            p2 = (cx + x2 * R, hy + y2 * R)
-            it = line(p1[0], p1[1], p2[0], p2[1], fill=INK, width=0.085 * R)
-            add_part(it, "line", (p1[0], p1[1], p2[0], p2[1]), 720, 240)
-
-        # ── 腮红：每边三道小斜杠 ──
-        for side in (-1, 1):
-            for dxo in (-0.07, 0.0, 0.07):
-                x0 = cx + side * 0.62 * R + dxo * R
-                y0 = hy + 0.06 * R
-                p1 = (x0 - 0.018 * R, y0 + 0.045 * R)
-                p2 = (x0 + 0.018 * R, y0 - 0.045 * R)
-                it = line(p1[0], p1[1], p2[0], p2[1], fill=BLUSH, width=0.05 * R)
-                add_part(it, "line", (p1[0], p1[1], p2[0], p2[1]),
-                         760 + random.uniform(0, 70), 220)
-
-        # ── 小直嘴 ──
-        m1 = (cx - 0.10 * R, hy + 0.30 * R)
-        m2 = (cx + 0.10 * R, hy + 0.30 * R)
-        it = line(m1[0], m1[1], m2[0], m2[1], fill=INK, width=0.075 * R)
-        add_part(it, "line", (m1[0], m1[1], m2[0], m2[1]), 780, 220)
-
-        # ── 三颗空心纽扣 ──
-        for i, yo in enumerate((1.06, 1.46, 1.86)):
-            bcx, bcy, rr = cx, hy + yo * R, 0.075 * R
-            it = cv.create_oval(bcx - rr, bcy - rr, bcx + rr, bcy + rr,
-                                outline=INK, width=0.05 * R)
-            self.snowman_items.append(it)
-            add_part(it, "ring", (bcx, bcy, rr, rr), 1010 + i * 70, 200)
-
-        # ── 树枝手臂 ──
-        b1 = (cx - 0.72 * R, hy + 1.12 * R)
-        t1 = (cx - 1.62 * R, hy + 0.50 * R)
-        it = line(b1[0], b1[1], t1[0], t1[1], fill=TWIG, width=0.08 * R)
-        add_part(it, "arm", (b1[0], b1[1], t1[0], t1[1]), 1150, 300)
-
-        f = 0.55                                    # 左臂上的小分枝
-        bb = (b1[0] + (t1[0] - b1[0]) * f, b1[1] + (t1[1] - b1[1]) * f)
-        tp = (bb[0] - 0.20 * R, bb[1] - 0.42 * R)
-        it = line(bb[0], bb[1], tp[0], tp[1], fill=TWIG, width=0.06 * R)
-        add_part(it, "line", (bb[0], bb[1], tp[0], tp[1]), 1340, 170)
-
-        b2 = (cx + 0.72 * R, hy + 1.18 * R)
-        t2 = (cx + 1.68 * R, hy + 0.94 * R)
-        it = line(b2[0], b2[1], t2[0], t2[1], fill=TWIG, width=0.08 * R)
-        add_part(it, "arm", (b2[0], b2[1], t2[0], t2[1]), 1150, 300)
-
-        f2 = 0.72                                   # 右臂上的小分枝
-        bb2 = (b2[0] + (t2[0] - b2[0]) * f2, b2[1] + (t2[1] - b2[1]) * f2)
-        tp2 = (bb2[0] + 0.05 * R, bb2[1] - 0.30 * R)
-        it = line(bb2[0], bb2[1], tp2[0], tp2[1], fill=TWIG, width=0.06 * R)
-        add_part(it, "line", (bb2[0], bb2[1], tp2[0], tp2[1]), 1340, 170)
-
-        # 全部收起，等 T_SNOWMAN_START 才开始出场
-        for h in (self.body, self.body_shade, self.head, self.head_shade):
-            self._set_blob(h, 0.001)
-
-        self.snowman_end = max(pt["t0"] + pt["dur"] for pt in self.parts) + 60
-        self._bob_dy = 0.0
-        self._blink_closed = False
-
-    def _render_snowman(self, t_ms):
-        t = t_ms - T_SNOWMAN_START
-        if t < 0:
-            return
-        R = self.R
-
-        if t < self.snowman_end:
-            # 1) 身体：弹性放大
-            sb = ease_out_back(min(1.0, t / 320.0))
-            self._set_blob(self.body, sb)
-            self._set_blob(self.body_shade, sb)
-
-            # 2) 脑袋：从上方掉下来，落到位置上略微回弹
-            ph = (t - 220) / 520.0
-            if ph > 0:
-                ph = min(1.0, ph)
-                eh = ease_out_back(ph)
-                drop = -1.25 * R * (1.0 - eh)
-                self._set_blob(self.head, eh, drop)
-                self._set_blob(self.head_shade, eh, drop)
-
-            # 3) 五官 / 纽扣 / 手臂
-            for pt in self.parts:
-                p = (t - pt["t0"]) / pt["dur"]
-                if p <= 0:
-                    continue
-                if pt["hidden"]:
-                    pt["hidden"] = False
-                    self.canvas.itemconfigure(pt["item"], state="normal")
-                if p >= 1.0:
-                    if not pt["done"]:
-                        self._apply_part(pt, 1.0)
-                        pt["done"] = True
-                    continue
-                self._apply_part(pt, ease_out_back(p))
-            return
-
-        # 全部长好之后：轻轻上下浮动 + 偶尔眨眼
-        t2 = t - self.snowman_end
-        dy = 2.6 * math.sin(t2 / 1000.0 * 2.0)
-        delta = dy - self._bob_dy
-        self._bob_dy = dy
-        if abs(delta) > 0.01:
-            for it in self.snowman_items:
-                self.canvas.move(it, 0, delta)
-        self._render_blink(t2)
-
-    def _render_blink(self, t2):
-        """每 3.2 秒眨一次眼（把眼睛压扁成一条缝，高光藏起来）"""
-        phase = t2 % 3200.0
-        closed = 1900.0 <= phase < 2050.0
-        if closed == self._blink_closed:
-            return
-        self._blink_closed = closed
-        bob = self._bob_dy
-        for item, hl, ecx, ecy, rx, ry in self.eyes:
-            if closed:
-                self.canvas.coords(item, ecx - rx, ecy + bob - ry * 0.18,
-                                   ecx + rx, ecy + bob + ry * 0.18)
-                self.canvas.itemconfigure(hl, state="hidden")
-            else:
-                self.canvas.coords(item, ecx - rx, ecy + bob - ry,
-                                   ecx + rx, ecy + bob + ry)
-                self.canvas.itemconfigure(hl, state="normal")
-
-    # ─────────────────────── 主循环 ───────────────────────
-
-    def _tick(self):
-        if not self.running or self.canvas is None:
-            return
-        t_ms = time.perf_counter() * 1000 - self.t0
-        self._render_snow(t_ms)
-        self._render_snowman(t_ms)
-        self.root.after(FRAME_MS, self._tick)
-
-    def _close_stage(self):
-        if not self.running:
-            return
-        try:
-            self.stage.destroy()
-        except (tk.TclError, AttributeError):
-            pass
-        self.stage = None
-        self.canvas = None
-        self.flakes.clear()
-        self.parts.clear()
-        self.snowman_items.clear()
-        self.eyes.clear()
-
-    # ─────────────────────── 祝福弹窗 ───────────────────────
-
-    def _create_popup(self, idx):
-        if idx and idx % len(self.msgs) == 0:
-            random.shuffle(self.msgs)
-        msg = self.msgs[idx % len(self.msgs)]
-
-        bg = random.choice(COLORS)
-        w = random.randint(190, 270)
-        h = random.randint(86, 126)
-        x, y = self._nice_position(w, h)
-
-        win = tk.Toplevel(self.root)
-        win.title("温馨提示")
-        win.geometry(f"{w}x{h}+{x}+{y}")
-        win.configure(bg=bg)
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-
-        # 白色描边 + 内卡片，比 ridge 边框更干净
-        card = tk.Frame(win, bg=bg, highlightbackground="#ffffff",
-                        highlightthickness=2)
-        card.pack(expand=True, fill="both", padx=3, pady=3)
-
-        tk.Label(
-            card,
-            text=msg,
-            bg=bg,
-            fg="#3a3a3a",
-            font=(FONT, random.randint(11, 14), "bold"),
-            wraplength=w - 34,
-            justify="center",
-        ).pack(expand=True, fill="both", padx=8, pady=6)
-
-        tk.Button(
-            card, text="✖", command=win.destroy,
-            bg=bg, fg="#8a8a8a", bd=0, highlightthickness=0,
-            activebackground=bg, activeforeground="#555555",
-            font=("Arial", 8), cursor="hand2",
-        ).place(relx=0.96, rely=0.06, anchor="ne")
-
-        win.lift()
-        self.popups.append(win)
-
-    def _nice_position(self, w, h):
-        """随机取位，并尽量避开已弹出的窗口（避免叠成一坨）"""
-        left = int(self.W * 0.03)
-        top = int(self.H * 0.04)
-        right = max(left + 1, int(self.W * 0.88) - w)
-        bottom = max(top + 1, int(self.H * 0.84) - h)
-
-        best = (left, top)
-        for _ in range(24):
-            x = random.randint(left, right)
-            y = random.randint(top, bottom)
-            best = (x, y)
-            cx, cy = x + w / 2, y + h / 2
-            ok = True
-            for pw, ph, px, py in self.used:
-                if (abs(cx - px - pw / 2) < (w + pw) * 0.40
-                        and abs(cy - py - ph / 2) < (h + ph) * 0.40):
-                    ok = False
-                    break
-            if ok:
-                break
-        self.used.append((w, h, best[0], best[1]))
-        return best
-
-    def _popup_sequence(self, idx):
-        if not self.running:
-            return
-        if idx >= POPUP_TOTAL:
-            self.root.after(T_FINAL_DELAY, self._final_card)
-            return
-
-        self._create_popup(idx)
-
-        # 节奏：前期慢，中期加快，后期疯狂喷涌
-        if idx < 10:
-            delay = 300
-        elif idx < 30:
-            delay = 105
-        else:
-            delay = 38
-
-        self.root.after(delay, lambda: self._popup_sequence(idx + 1))
-
-    # ─────────────────────── 收尾卡片 ───────────────────────
-
-    def _final_card(self):
-        if not self.running:
-            return
-
-        w = int(min(self.W * 0.46, 700))
-        h = int(w * 0.28)
-        cx = self.W // 2
-        y_to = (self.H - h) // 2
-
-        win = tk.Toplevel(self.root)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.attributes("-alpha", 0.0)
-        win.geometry(f"{w}x{h}+{cx - w // 2}+{y_to + 40}")
-        win.configure(bg="#ffeef5")
-
-        cv = tk.Canvas(win, width=w, height=h, bg="#ffeef5",
-                       highlightthickness=0, bd=0)
-        cv.pack(fill="both", expand=True)
-
-        self._round_rect(cv, 3, 3, w - 3, h - 3, 28,
-                         fill="#fffafd", outline="#ff9dc3", width=3)
-
-        cv.create_text(w / 2, h * 0.20, text="♥", fill="#ff5f9e",
-                       font=("Segoe UI Symbol", 18, "bold"))
-
-        fs = max(18, min(30, int(w * 0.043)))
-        cv.create_text(w / 2, h * 0.60, text=FINAL_TEXT,
-                       fill="#d6336c", font=(FONT, fs, "bold"))
-
-        self.final_win = win
-        win.lift()
-        try:
-            win.focus_force()
-        except tk.TclError:
-            pass
-
-        self._fade_in(win, w, h, cx, y_to + 40, y_to)
-        self.root.after(600, self._watch_close)
-
-    @staticmethod
-    def _round_rect(cv, x1, y1, x2, y2, r, **kw):
-        pts = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
-        ]
-        return cv.create_polygon(pts, smooth=True, **kw)
-
-    def _fade_in(self, win, w, h, cx, y_from, y_to, step=0, total=18):
-        if not self.running:
-            return
-        try:
-            if not win.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        step += 1
-        p = min(1.0, step / total)
-        try:
-            win.attributes("-alpha", p)
-            y = int(y_from + (y_to - y_from) * (1 - (1 - p) ** 2))
-            win.geometry(f"{w}x{h}+{cx - w // 2}+{y}")
-            win.lift()                 # 每帧重新置顶，避免被已弹出的弹窗压住
-        except tk.TclError:
-            return
-        if step < total:
-            self.root.after(20, lambda: self._fade_in(win, w, h, cx, y_from, y_to, step, total))
-
-    # ─────────────────────── 收尾 / 保命 ───────────────────────
-
-    def _watch_close(self):
-        """所有弹窗和收尾卡片都关掉之后，自动退出进程"""
-        if not self.running:
-            return
-        self.popups = [w for w in self.popups if w.winfo_exists()]
-        final_alive = self.final_win is not None and self.final_win.winfo_exists()
-        if not self.popups and not final_alive:
-            self.running = False
-            self.root.quit()
-            return
-        self.root.after(700, self._watch_close)
-
-    def _emergency_close(self, event=None):
-        print("触发保命机制，正在关闭所有窗口...")
-        self.running = False
-        targets = list(self.popups) + [self.final_win, self.stage]
-        for w in targets:
-            if w is None:
-                continue
-            try:
-                w.destroy()
-            except tk.TclError:
-                pass
-        self.root.quit()
-
-
-def main():
-    root = tk.Tk()
-    root.withdraw()                      # 隐藏主窗口，只当"调度器"用
-    Celebration(root)
-    root.mainloop()
-    try:
-        root.destroy()
-    except tk.TclError:
-        pass
-
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>暖心雪人 · 祝福弹窗</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #060b16;
+    font-family: "微软雅黑", "Microsoft YaHei", sans-serif;
+    user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    background: radial-gradient(circle at 50% 30%, #0d1b35 0%, #060b16 75%);
+    z-index: 1;
+  }
+  #snowCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #popupLayer { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+  .popup {
+    position: absolute; width: 220px; min-height: 96px;
+    border-radius: 10px; border: 3px solid #fff; padding: 10px;
+    display: flex; align-items: center; justify-content: center;
+    text-align: center; color: #3a3a3a; font-weight: bold;
+    box-shadow: 0 6px 18px rgba(0,0,0,.35);
+    pointer-events: auto;
+    animation: popIn .28s cubic-bezier(.2,1.4,.5,1);
+  }
+  @keyframes popIn { from { transform: scale(.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .popup .close {
+    position: absolute; top: 4px; right: 6px;
+    width: 20px; height: 20px; border: none; background: transparent;
+    color: #8a8a8a; font-size: 14px; cursor: pointer; line-height: 20px;
+  }
+  #finalCard {
+    position: fixed; left: 50%; top: 50%;
+    transform: translate(-50%, -50%) translateY(40px);
+    width: min(46vw, 700px); min-width: 300px;
+    padding: 28px 20px; border-radius: 28px;
+    background: #fffafd; border: 3px solid #ff9dc3;
+    text-align: center; box-shadow: 0 12px 40px rgba(255,95,158,.35);
+    opacity: 0; z-index: 100;
+    transition: opacity .6s ease, transform .6s ease;
+  }
+  #finalCard.show { opacity: 1; transform: translate(-50%, -50%) translateY(0); }
+  #finalCard .heart { color: #ff5f9e; font-size: 28px; margin-bottom: 12px; }
+  #finalCard .text { color: #d6336c; font-size: clamp(20px, 2.6vw, 30px); font-weight: bold; letter-spacing: 2px; }
+  #controls { position: fixed; right: 16px; bottom: 16px; z-index: 200; display: flex; gap: 10px; }
+  #controls button {
+    padding: 8px 14px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,.35);
+    background: rgba(255,255,255,.12); color: #fff; font-size: 13px;
+    cursor: pointer; backdrop-filter: blur(6px);
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="snowCanvas"></canvas></div>
+<div id="popupLayer"></div>
+<div id="finalCard">
+  <div class="heart">♥</div>
+  <div class="text">初见乍惊欢，久处仍怦然</div>
+</div>
+<div id="controls">
+  <button id="btnReset">重新播放</button>
+  <button id="btnClear">关闭全部</button>
+</div>
+
+<script>
+const MESSAGES = [
+  "保持微笑呀", "今天过得开心嘛", "记得吃水果", "天冷了，多穿衣服",
+  "愿所有烦恼都消失", "多喝水哦~", "别熬夜", "梦想成真",
+  "我想你了", "顺顺利利", "好好爱自己", "期待下一次见面",
+  "天天开心", "圣诞快乐", "早点休息", "喜乐无忧",
+  "一切都会好起来的", "你是最棒的！", "记得吃早饭", "保持好心情"
+];
+const COLORS = ["#FFB6C1","#87CEEB","#98FB98","#FFD700","#FFA07A","#E6E6FA","#F0E68C","#AFEEEE","#FFE4E1","#FFFACD","#D8BFD8","#B0E0E6","#FFDAB9"];
+const POPUP_TOTAL = 60;
+const SNOW_WHITE="#fbfdff", SNOW_BODY="#f8fbff", SNOW_SHADE="#edf4fc", INK="#141414", BLUSH="#ff9db6", TWIG="#7c8f3f";
+const T_SNOWMAN_START=2200, T_POPUP_START=4700, T_FINAL_DELAY=1800, FRAME_MS=20;
+
+const canvas=document.getElementById('snowCanvas'), ctx=canvas.getContext('2d');
+const popupLayer=document.getElementById('popupLayer'), finalCard=document.getElementById('finalCard');
+let W=innerWidth, H=innerHeight, running=true, t0=0, timers=[], popupEls=[];
+canvas.width=W; canvas.height=H;
+
+function easeOutBack(p){const c1=1.70158,c3=c1+1;return 1+c3*Math.pow(p-1,3)+c1*Math.pow(p-1,2);}
+
+let flakes=[];
+function buildSnow(){
+  flakes=[];
+  const n=Math.max(120,Math.floor(W*H/9000));
+  for(let i=0;i<n;i++){
+    const r=[1,1,2,2,2,3,3,4][Math.floor(Math.random()*8)];
+    const col=r>=3?"#fff":r===2?["#ffffff","#eaf2fc","#d8e4f4"][Math.floor(Math.random()*3)]:["#cfdcec","#bccbe0","#e9f0fb"][Math.floor(Math.random()*3)];
+    flakes.push({baseX:Math.random()*(W+40)-20,y:Math.random()*H,r,vy:.5+r*.38+Math.random()*.5,swayAmp:6+Math.random()*20,phase:Math.random()*6.28,swaySpeed:.6+Math.random()*.9,col});
+  }
+}
+function renderSnow(tMs){
+  ctx.clearRect(0,0,W,H); const t=tMs/1000;
+  for(const f of flakes){
+    f.y+=f.vy; if(f.y>H+12){f.y=-12;f.baseX=Math.random()*(W+40)-20;}
+    const x=f.baseX+f.swayAmp*Math.sin(t*f.swaySpeed*1.6+f.phase);
+    ctx.beginPath(); ctx.arc(x,f.y,f.r,0,6.283); ctx.fillStyle=f.col; ctx.fill();
+  }
+}
+
+let R=1,cx=0,hy=0,by=0,snowmanEnd=0,parts=[],bobDy=0,eyes=[];
+function initSnowmanGeometry(){R=Math.min(W,H)*0.11;cx=W*0.5;hy=H*0.5-0.76*R;by=hy+1.50*R;}
+function blobPoints(cx_,cy_,rx,ry,seed,n=16,jitter=0.055){
+  const pts=[]; let s=seed;
+  const rnd=()=>{s=(s*9301+49297)%233280; return s/233280;};
+  for(let i=0;i<n;i++){const th=2*Math.PI*i/n,k=1+(rnd()*2-1)*jitter;pts.push([cx_+Math.cos(th)*rx*k,cy_+Math.sin(th)*ry*k]);}
+  return pts;
+}
+function drawBlob(cx_,cy_,rx,ry,seed,fill,scale=1){
+  if(scale<=0.001)return;
+  const pts=blobPoints(cx_,cy_,rx*scale,ry*scale,seed);
+  ctx.beginPath(); ctx.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.closePath(); ctx.fillStyle=fill; ctx.fill();
+}
+function initParts(){
+  parts=[]; eyes=[];
+  [{ex:-0.31,ey:-0.14,erx:0.105,ery:0.125},{ex:0.27,ey:-0.11,erx:0.125,ery:0.145}].forEach(d=>{
+    eyes.push({exc:cx+d.ex*R,eyc:hy+d.ey*R,rx:d.erx*R,ry:d.ery*R,t0:700+Math.random()*60,dur:240});
+  });
+  [[-0.50,-0.37,-0.20,-0.31],[0.16,-0.39,0.45,-0.38]].forEach(([x1,y1,x2,y2])=>{
+    parts.push({kind:'line',x1:cx+x1*R,y1:hy+y1*R,x2:cx+x2*R,y2:hy+y2*R,w:0.085*R,col:INK,t0:720,dur:240});
+  });
+  for(const side of[-1,1]) for(const dxo of[-0.07,0,0.07]){
+    const x0=cx+side*0.62*R+dxo*R, y0=hy+0.06*R;
+    parts.push({kind:'line',x1:x0-0.018*R,y1:y0+0.045*R,x2:x0+0.018*R,y2:y0-0.045*R,w:0.05*R,col:BLUSH,t0:760+Math.random()*70,dur:220});
+  }
+  parts.push({kind:'line',x1:cx-0.10*R,y1:hy+0.30*R,x2:cx+0.10*R,y2:hy+0.30*R,w:0.075*R,col:INK,t0:780,dur:220});
+  [1.06,1.46,1.86].forEach((yo,i)=>{
+    parts.push({kind:'ring',cx,cy:hy+yo*R,r:0.075*R,w:0.05*R,col:INK,t0:1010+i*70,dur:200});
+  });
+  const b1=[cx-0.72*R,hy+1.12*R], t1=[cx-1.62*R,hy+0.50*R];
+  parts.push({kind:'arm',bx:b1[0],by:b1[1],tx:t1[0],ty:t1[1],w:0.08*R,col:TWIG,t0:1150,dur:300});
+  const f=0.55, bb=[b1[0]+(t1[0]-b1[0])*f,b1[1]+(t1[1]-b1[1])*f], tp=[bb[0]-0.20*R,bb[1]-0.42*R];
+  parts.push({kind:'line',x1:bb[0],y1:bb[1],x2:tp[0],y2:tp[1],w:0.06*R,col:TWIG,t0:1340,dur:170});
+  const b2=[cx+0.72*R,hy+1.18*R], t2=[cx+1.68*R,hy+0.94*R];
+  parts.push({kind:'arm',bx:b2[0],by:b2[1],tx:t2[0],ty:t2[1],w:0.08*R,col:TWIG,t0:1150,dur:300});
+  const f2=0.72, bb2=[b2[0]+(t2[0]-b2[0])*f2,b2[1]+(t2[1]-b2[1])*f2], tp2=[bb2[0]+0.05*R,bb2[1]-0.30*R];
+  parts.push({kind:'line',x1:bb2[0],y1:bb2[1],x2:tp2[0],y2:tp2[1],w:0.06*R,col:TWIG,t0:1340,dur:170});
+  snowmanEnd=Math.max(...parts.map(p=>p.t0+p.dur),...eyes.map(e=>e.t0+e.dur))+60;
+}
+function drawLineScale(x1,y1,x2,y2,s,col,w){
+  const mx=(x1+x2)/2,my=(y1+y2)/2;
+  ctx.beginPath(); ctx.moveTo(mx+(x1-mx)*s,my+(y1-my)*s); ctx.lineTo(mx+(x2-mx)*s,my+(y2-my)*s);
+  ctx.strokeStyle=col; ctx.lineWidth=Math.max(1,w); ctx.lineCap='round'; ctx.stroke();
+}
+function drawArmScale(bx,by,tx,ty,s,col,w){
+  ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(bx+(tx-bx)*s,by+(ty-by)*s);
+  ctx.strokeStyle=col; ctx.lineWidth=Math.max(1,w); ctx.lineCap='round'; ctx.stroke();
+}
+function renderSnowman(tMs){
+  const t=tMs-T_SNOWMAN_START; if(t<0)return;
+  if(t<snowmanEnd){
+    const sb=easeOutBack(Math.min(1,t/320));
+    drawBlob(cx,by,0.95*R,0.98*R,11,SNOW_BODY,sb);
+    drawBlob(cx+0.06*R,by+0.10*R,0.78*R,0.80*R,5,SNOW_SHADE,sb);
+    const ph=(t-220)/520;
+    if(ph>0){
+      const p=Math.min(1,ph), eh=easeOutBack(p), drop=-1.25*R*(1-eh);
+      drawBlob(cx,hy+drop,1.00*R,0.94*R,23,SNOW_WHITE,eh);
+      drawBlob(cx+0.10*R,hy+0.16*R+drop,0.78*R,0.74*R,7,"#f3f8fe",eh);
+    }
+    for(const e of eyes){
+      const p=(t-e.t0)/e.dur; if(p<=0)continue; const s=easeOutBack(Math.min(1,p));
+      ctx.beginPath(); ctx.ellipse(e.exc,e.eyc,e.rx*s,e.ry*s,0,0,6.283); ctx.fillStyle=INK; ctx.fill();
+      ctx.beginPath(); ctx.arc(e.exc-e.rx*0.30,e.eyc-e.ry*0.34,0.032*R*s,0,6.283); ctx.fillStyle="#fff"; ctx.fill();
+    }
+    for(const pt of parts){
+      const p=(t-pt.t0)/pt.dur; if(p<=0)continue; const s=easeOutBack(Math.min(1,p));
+      if(pt.kind==='line') drawLineScale(pt.x1,pt.y1,pt.x2,pt.y2,s,pt.col,pt.w);
+      else if(pt.kind==='ring'){ctx.beginPath();ctx.arc(pt.cx,pt.cy,pt.r*s,0,6.283);ctx.strokeStyle=pt.col;ctx.lineWidth=Math.max(1,pt.w);ctx.stroke();}
+      else if(pt.kind==='arm') drawArmScale(pt.bx,pt.by,pt.tx,pt.ty,s,pt.col,pt.w);
+    }
+    return;
+  }
+  const t2=t-snowmanEnd, dy=2.6*Math.sin(t2/1000*2.0); bobDy=dy;
+  ctx.save(); ctx.translate(0,dy);
+  drawBlob(cx,by,0.95*R,0.98*R,11,SNOW_BODY,1);
+  drawBlob(cx+0.06*R,by+0.10*R,0.78*R,0.80*R,5,SNOW_SHADE,1);
+  drawBlob(cx,hy,1.00*R,0.94*R,23,SNOW_WHITE,1);
+  drawBlob(cx+0.10*R,hy+0.16*R,0.78*R,0.74*R,7,"#f3f8fe",1);
+  const phase=t2%3200, closed=phase>=1900&&phase<2050;
+  for(const e of eyes){
+    ctx.beginPath();
+    if(closed){ ctx.ellipse(e.exc,e.eyc,e.rx,e.ry*0.18,0,0,6.283); ctx.fillStyle=INK; ctx.fill(); }
+    else {
+      ctx.ellipse(e.exc,e.eyc,e.rx,e.ry,0,0,6.283); ctx.fillStyle=INK; ctx.fill();
+      ctx.beginPath(); ctx.arc(e.exc-e.rx*0.30,e.eyc-e.ry*0.34,0.032*R,0,6.283); ctx.fillStyle="#fff"; ctx.fill();
+    }
+  }
+  for(const pt of parts){
+    if(pt.kind==='line') drawLineScale(pt.x1,pt.y1,pt.x2,pt.y2,1,pt.col,pt.w);
+    else if(pt.kind==='ring'){ctx.beginPath();ctx.arc(pt.cx,pt.cy,pt.r,0,6.283);ctx.strokeStyle=pt.col;ctx.lineWidth=Math.max(1,pt.w);ctx.stroke();}
+    else if(pt.kind==='arm') drawArmScale(pt.bx,pt.by,pt.tx,pt.ty,1,pt.col,pt.w);
+  }
+  ctx.restore();
+}
+
+function nicePosition(w,h){
+  const left=Math.floor(W*0.03), top=Math.floor(H*0.04);
+  const right=Math.max(left+1,Math.floor(W*0.88)-w), bottom=Math.max(top+1,Math.floor(H*0.84)-h);
+  let best=[left,top];
+  for(let i=0;i<24;i++){
+    const x=left+Math.random()*(right-left), y=top+Math.random()*(bottom-top); best=[x,y];
+    const ccx=x+w/2, ccy=y+h/2; let ok=true;
+    for(const el of popupEls){
+      const px=el.offsetLeft,py=el.offsetTop,pw=el.offsetWidth,ph=el.offsetHeight;
+      if(Math.abs(ccx-(px+pw/2))<(w+pw)*0.40 && Math.abs(ccy-(py+ph/2))<(h+ph)*0.40){ok=false;break;}
+    }
+    if(ok)break;
+  }
+  return best;
+}
+function createPopup(idx){
+  const msg=MESSAGES[idx%MESSAGES.length], bg=COLORS[Math.floor(Math.random()*COLORS.length)];
+  const w=190+Math.floor(Math.random()*80), h=86+Math.floor(Math.random()*40);
+  const [x,y]=nicePosition(w,h);
+  const div=document.createElement('div'); div.className='popup';
+  div.style.cssText=`left:${x}px;top:${y}px;width:${w}px;min-height:${h}px;background:${bg};font-size:${11+Math.floor(Math.random()*4)}px`;
+  const span=document.createElement('span'); span.textContent=msg; div.appendChild(span);
+  const btn=document.createElement('button'); btn.className='close'; btn.textContent='✖';
+  btn.onclick=()=>{div.remove(); popupEls=popupEls.filter(e=>e!==div);};
+  div.appendChild(btn); popupLayer.appendChild(div); popupEls.push(div);
+}
+function popupSequence(idx){
+  if(!running)return;
+  if(idx>=POPUP_TOTAL){schedule(T_FINAL_DELAY,()=>finalCard.classList.add('show'));return;}
+  createPopup(idx);
+  const delay=idx<10?300:idx<30?105:38;
+  schedule(delay,()=>popupSequence(idx+1));
+}
+function schedule(ms,fn){const id=setTimeout(()=>{timers=timers.filter(t=>t!==id);fn();},ms); timers.push(id);}
+function loop(now){ if(!running)return; renderSnow(now-t0); renderSnowman(now-t0); requestAnimationFrame(loop); }
+
+function clearAll(){
+  timers.forEach(clearTimeout); timers=[]; running=false;
+  popupEls.forEach(el=>el.remove()); popupEls=[];
+  finalCard.classList.remove('show'); ctx.clearRect(0,0,W,H);
+}
+function startShow(){
+  clearAll(); running=true; t0=performance.now();
+  initSnowmanGeometry(); initParts(); buildSnow(); bobDy=0;
+  requestAnimationFrame(loop); schedule(T_POPUP_START,()=>popupSequence(0));
+}
+document.getElementById('btnClear').onclick=clearAll;
+document.getElementById('btnReset').onclick=startShow;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')clearAll();});
+addEventListener('resize',()=>{W=innerWidth;H=innerHeight;canvas.width=W;canvas.height=H;buildSnow();initSnowmanGeometry();initParts();});
+startShow();
+</script>
+</body>
+</html>
 
 if __name__ == "__main__":
     main()
